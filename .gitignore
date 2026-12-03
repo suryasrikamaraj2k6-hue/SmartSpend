@@ -2,3 +2,18 @@ target/
 .idea/
 .vscode/
 *.iml
+
+# Java compiled files
+*.class
+
+# Local financial data and backups
+smartspend-data/
+smartspend-backup/
+
+# Personal source/config backups
+Dockerfile_backup
+SmartSpend_backup_before_UPI.java
+pom_backup.xml
+
+# Maven generated files
+dependency-reduced-pom.xml

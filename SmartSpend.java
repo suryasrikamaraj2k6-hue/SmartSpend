@@ -47,16 +47,25 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
-
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.text.PDFTextStripper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
-
 public class SmartSpend {
 
     // ------------------------------------------------------------------ constants
-    static final String[] EXPENSE_CATS = {"Food", "Travel", "Bills", "Shopping", "Health", "Education", "Entertainment", "Others"};
-    static final String[] INCOME_CATS = {"Salary", "Pocket Money", "Freelance", "Gift", "Other Income"};
-    static final String[] MODES = {"Cash", "UPI", "Card"};
+    static final String[] EXPENSE_CATS = {
+    "Food", "Groceries", "Travel", "Bills", "Shopping",
+    "Health", "Education", "Entertainment", "Personal Transfer", "Others"
+};
+
+static final String[] INCOME_CATS = {
+    "Salary", "Pocket Money", "Freelance", "Gift",
+    "Cashback & Rewards", "Other Income"
+};
+
+static final String[] MODES = {"Cash", "UPI", "Card"};
 
     // ------------------------------------------------------------------ model
     record Txn(int id, LocalDate date, String type, String category, String mode, double amount, String note) {
@@ -439,6 +448,45 @@ public class SmartSpend {
     }
 
     // ------------------------------------------------------------------ web server
+    static int recategorizeExistingUpiTransactions() {
+    int updated = 0;
+
+    for (Txn t : repo.transactions()) {
+
+        if (!"UPI".equalsIgnoreCase(t.mode())) {
+            continue;
+        }
+
+        // Only update transactions that still have default categories.
+        boolean defaultCategory =
+                "Others".equalsIgnoreCase(t.category())
+                || "Other Income".equalsIgnoreCase(t.category());
+
+        if (!defaultCategory) {
+            continue;
+        }
+
+        String newCategory = categorizeUpi(t.note(), t.type());
+
+        if (!newCategory.equals(t.category())) {
+
+            Txn updatedTxn = new Txn(
+                    t.id(),
+                    t.date(),
+                    t.type(),
+                    newCategory,
+                    t.mode(),
+                    t.amount(),
+                    t.note()
+            );
+
+            repo.updateTxn(updatedTxn);
+            updated++;
+        }
+    }
+
+    return updated;
+}
     public static void main(String[] args) throws Exception {
         boolean demo = false;
         int port = Integer.parseInt(System.getenv().getOrDefault("PORT", "8080"));
@@ -463,20 +511,589 @@ public class SmartSpend {
             System.out.println("Storage: local files in ./smartspend-data");
         }
         if (demo && repo.transactions().isEmpty()) seedDemoData();
-
+        int recategorized = recategorizeExistingUpiTransactions();
+System.out.println("Updated " + recategorized + " existing UPI transaction categories.");
         HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
         server.createContext("/", SmartSpend::handle);
         server.start();
         System.out.println("SmartSpend is running.  Open  http://localhost:" + port);
         System.out.println("Press Ctrl+C to stop.");
     }
+static void handleCsvImport(HttpExchange ex) throws IOException {
+    try {
+        String contentType = ex.getRequestHeaders()
+                .getFirst("Content-Type");
 
+        if (contentType == null ||
+                !contentType.toLowerCase(Locale.ROOT).contains("multipart/form-data")) {
+            throw new IllegalArgumentException("Please upload a CSV or PDF file.");
+        }
+
+        String boundary = null;
+
+        for (String part : contentType.split(";")) {
+            part = part.trim();
+
+            if (part.startsWith("boundary=")) {
+                boundary = part.substring(9).replace("\"", "");
+            }
+        }
+
+        if (boundary == null || boundary.isBlank()) {
+            throw new IllegalArgumentException("Invalid upload format.");
+        }
+
+        byte[] data = ex.getRequestBody().readNBytes(2_000_001);
+
+        if (data.length > 2_000_000) {
+            throw new IllegalArgumentException("File size must be below 2 MB.");
+        }
+
+        String body = new String(data, StandardCharsets.ISO_8859_1);
+
+        String[] parts = body.split(
+                "--" + java.util.regex.Pattern.quote(boundary)
+        );
+
+        byte[] fileBytes = null;
+        String filename = "";
+
+        for (String part : parts) {
+            if (part.contains("name=\"file\"")) {
+                int start = part.indexOf("\r\n\r\n");
+
+                if (start >= 0) {
+                    String headers = part.substring(0, start);
+
+                    java.util.regex.Matcher matcher =
+                            java.util.regex.Pattern
+                                    .compile("filename=\"([^\"]*)\"")
+                                    .matcher(headers);
+
+                    if (matcher.find()) {
+                        filename = matcher.group(1);
+                    }
+
+                    start += 4;
+                    int end = part.lastIndexOf("\r\n");
+
+                    if (end > start) {
+                        fileBytes = part.substring(start, end)
+                                .getBytes(StandardCharsets.ISO_8859_1);
+                    }
+                }
+
+                break;
+            }
+        }
+
+        if (fileBytes == null || fileBytes.length == 0) {
+            throw new IllegalArgumentException("No file was selected.");
+        }
+
+        String lowerFilename = filename.toLowerCase(Locale.ROOT);
+
+        if (lowerFilename.endsWith(".csv")) {
+
+            String csv = new String(
+                    fileBytes,
+                    StandardCharsets.UTF_8
+            );
+
+            String result = importUpiCsv(csv);
+
+            redirect(ex, "/transactions?msg=" + enc(result));
+
+        } else if (lowerFilename.endsWith(".pdf")) {
+
+    String extractedText = extractPdfText(fileBytes);
+
+    String result = importUpiPdf(extractedText);
+
+    redirect(ex, "/transactions?msg=" + enc(result));
+
+        } else {
+            throw new IllegalArgumentException(
+                    "Only CSV and PDF files are supported."
+            );
+        }
+
+    } catch (IllegalArgumentException e) {
+        redirect(ex, "/transactions?err=" + enc(e.getMessage()));
+
+    } catch (IOException e) {
+        redirect(ex, "/transactions?err=" +
+                enc("Unable to read the uploaded file. Please check the PDF or CSV."));
+    }
+}
+    static String extractPdfText(byte[] pdfBytes) throws IOException {
+    try (PDDocument document = Loader.loadPDF(pdfBytes)) {
+
+        if (document.isEncrypted()) {
+            throw new IllegalArgumentException(
+                "Password-protected PDFs are not supported."
+            );
+        }
+
+        if (document.getNumberOfPages() == 0) {
+            throw new IllegalArgumentException("The PDF is empty.");
+        }
+
+        PDFTextStripper stripper = new PDFTextStripper();
+        String text = stripper.getText(document);
+
+        if (text == null || text.isBlank()) {
+            throw new IllegalArgumentException(
+                "No readable text found. Scanned PDFs are not supported yet."
+            );
+        }
+
+        return text;
+    }
+}
+    static List<List<String>> parseCsvRows(String csv) {
+    List<List<String>> rows = new ArrayList<>();
+    List<String> row = new ArrayList<>();
+    StringBuilder field = new StringBuilder();
+    boolean quoted = false;
+
+    for (int i = 0; i < csv.length(); i++) {
+        char c = csv.charAt(i);
+
+        if (c == '"') {
+            if (quoted && i + 1 < csv.length() && csv.charAt(i + 1) == '"') {
+                field.append('"');
+                i++;
+            } else {
+                quoted = !quoted;
+            }
+        } else if (c == ',' && !quoted) {
+            row.add(field.toString().trim());
+            field.setLength(0);
+        } else if ((c == '\n' || c == '\r') && !quoted) {
+            if (c == '\r' && i + 1 < csv.length() && csv.charAt(i + 1) == '\n') {
+                i++;
+            }
+
+            row.add(field.toString().trim());
+            field.setLength(0);
+
+            if (row.stream().anyMatch(v -> !v.isBlank())) {
+                rows.add(row);
+            }
+
+            row = new ArrayList<>();
+        } else {
+            field.append(c);
+        }
+    }
+
+    row.add(field.toString().trim());
+
+    if (row.stream().anyMatch(v -> !v.isBlank())) {
+        rows.add(row);
+    }
+
+    return rows;
+}
+
+static String normalizeHeader(String value) {
+    return value.toLowerCase(Locale.ROOT)
+            .replaceAll("[^a-z0-9]", "");
+}
+
+static int findColumn(List<String> headers, String... names) {
+    for (int i = 0; i < headers.size(); i++) {
+        String h = normalizeHeader(headers.get(i));
+
+        for (String name : names) {
+            if (h.equals(normalizeHeader(name))) {
+                return i;
+            }
+        }
+    }
+
+    return -1;
+}
+
+static String cell(List<String> row, int index) {
+    return index >= 0 && index < row.size()
+            ? row.get(index).trim()
+            : "";
+}
+
+static double parseAmount(String value) {
+    String cleaned = value.replaceAll("[^0-9.]", "");
+
+    if (cleaned.isBlank()) {
+        return 0;
+    }
+
+    return Math.abs(Double.parseDouble(cleaned));
+}
+
+static LocalDate parseStatementDate(String value) {
+    String[] formats = {
+            "yyyy-MM-dd",
+            "dd-MM-yyyy",
+            "dd/MM/yyyy",
+            "dd-MM-yy",
+            "dd/MM/yy",
+            "dd MMM yyyy",
+            "dd-MMM-yyyy",
+            "dd MMM, yyyy",
+            "yyyy/MM/dd"
+    };
+
+    for (String format : formats) {
+        try {
+            return LocalDate.parse(
+                    value.trim(),
+                    java.time.format.DateTimeFormatter
+                            .ofPattern(format, Locale.ENGLISH)
+            );
+        } catch (DateTimeException ignored) {
+        }
+    }
+
+    throw new IllegalArgumentException("Unsupported transaction date: " + value);
+}
+
+static String categorizeUpi(String description, String type) {
+    String text = description.toLowerCase(Locale.ROOT);
+
+    if (type.equals("income")) {
+        if (text.matches(".*(google pay rewards|cashback|cash back|reward).*")) {
+            return "Cashback & Rewards";
+        }
+
+        if (text.contains("salary")) {
+            return "Salary";
+        }
+
+        if (text.contains("gift")) {
+            return "Gift";
+        }
+
+        return "Other Income";
+    }
+
+    if (text.matches(".*(swiggy|zomato|restaurant|cafe|food).*")) {
+        return "Food";
+    }
+
+    if (text.matches(".*(grocery|groceries|supermarket|reliance fresh|dmart).*")) {
+        return "Groceries";
+    }
+
+    if (text.matches(".*(uber|ola|rapido|petrol|fuel|metro|bus|railway).*")) {
+        return "Travel";
+    }
+
+    if (text.matches(".*(electricity|water|mobile|recharge|broadband|bill).*")) {
+        return "Bills";
+    }
+
+    if (text.matches(".*(amazon|flipkart|myntra|shopping).*")) {
+        return "Shopping";
+    }
+
+    if (text.matches(".*(pharmacy|hospital|medical|clinic).*")) {
+        return "Health";
+    }
+
+    if (text.matches(".*(college|school|course|books|education).*")) {
+        return "Education";
+    }
+
+    if (text.matches(".*(movie|cinema|netflix|spotify).*")) {
+        return "Entertainment";
+    }
+
+    if (text.startsWith("paid to ")) {
+        return "Personal Transfer";
+    }
+
+    return "Others";
+}
+
+static String importUpiCsv(String csv) {
+    List<List<String>> rows = parseCsvRows(csv);
+
+    if (rows.size() < 2) {
+        throw new IllegalArgumentException(
+                "The CSV does not contain transaction rows."
+        );
+    }
+
+    List<String> headers = rows.get(0);
+
+    int dateCol = findColumn(headers,
+            "Date", "Transaction Date", "Txn Date", "Value Date");
+
+    int descriptionCol = findColumn(headers,
+            "Narration", "Description", "Particulars", "Remarks", "Details");
+
+    int debitCol = findColumn(headers,
+            "Debit", "Withdrawal", "Withdrawals", "Dr", "Debit Amount");
+
+    int creditCol = findColumn(headers,
+            "Credit", "Deposit", "Deposits", "Cr", "Credit Amount");
+
+    int amountCol = findColumn(headers,
+            "Amount", "Transaction Amount");
+
+    int typeCol = findColumn(headers,
+            "Type", "Dr/Cr", "Transaction Type");
+
+    int modeCol = findColumn(headers,
+            "Mode", "Payment Mode", "Channel");
+
+    if (dateCol < 0 || descriptionCol < 0 ||
+            (debitCol < 0 && creditCol < 0 && amountCol < 0)) {
+        throw new IllegalArgumentException(
+                "Required CSV columns were not recognised."
+        );
+    }
+
+    int imported = 0;
+    int ignored = 0;
+    int duplicates = 0;
+
+    List<Txn> existing = repo.transactions();
+
+    for (int i = 1; i < rows.size(); i++) {
+        List<String> row = rows.get(i);
+
+        try {
+            String description = cell(row, descriptionCol);
+            String mode = cell(row, modeCol);
+
+            if (!description.toLowerCase(Locale.ROOT).contains("upi")
+                    && !mode.toLowerCase(Locale.ROOT).contains("upi")) {
+                ignored++;
+                continue;
+            }
+
+            LocalDate date = parseStatementDate(cell(row, dateCol));
+
+            double debit = debitCol >= 0
+                    ? parseAmount(cell(row, debitCol)) : 0;
+
+            double credit = creditCol >= 0
+                    ? parseAmount(cell(row, creditCol)) : 0;
+
+            double amount;
+            String type;
+
+            if (debit > 0) {
+                amount = debit;
+                type = "expense";
+            } else if (credit > 0) {
+                amount = credit;
+                type = "income";
+            } else if (amountCol >= 0) {
+                String amountText = cell(row, amountCol);
+                amount = parseAmount(amountText);
+
+                String direction = cell(row, typeCol)
+                        .toLowerCase(Locale.ROOT);
+
+                if (amountText.startsWith("-")
+                        || direction.contains("debit")
+                        || direction.equals("dr")) {
+                    type = "expense";
+                } else if (direction.contains("credit")
+                        || direction.equals("cr")) {
+                    type = "income";
+                } else {
+                    ignored++;
+                    continue;
+                }
+            } else {
+                ignored++;
+                continue;
+            }
+
+            if (amount <= 0) {
+                ignored++;
+                continue;
+            }
+
+            String category = categorizeUpi(description, type);
+
+            boolean duplicate = existing.stream().anyMatch(t ->
+                    t.date().equals(date)
+                    && t.type().equals(type)
+                    && t.mode().equalsIgnoreCase("UPI")
+                    && Math.abs(t.amount() - amount) < 0.001
+                    && t.note().equalsIgnoreCase(description)
+            );
+
+            if (duplicate) {
+                duplicates++;
+                continue;
+            }
+
+            repo.addTxn(new Txn(
+                    0, date, type, category, "UPI", amount, description
+            ));
+
+            imported++;
+
+        } catch (Exception e) {
+            ignored++;
+        }
+    }
+
+    return "Imported " + imported
+            + " UPI transactions. Skipped " + duplicates
+            + " possible duplicates. Ignored " + ignored + " rows.";
+}
+    static String importUpiPdf(String pdfText) {
+
+    String[] lines = pdfText.split("\\R");
+
+    int imported = 0;
+    int ignored = 0;
+    int duplicates = 0;
+
+    List<Txn> existing = new ArrayList<>(repo.transactions());
+
+    java.util.regex.Pattern datePattern =
+            java.util.regex.Pattern.compile(
+                    "^\\d{1,2}\\s+[A-Za-z]{3},\\s*\\d{4}$"
+            );
+
+    java.util.regex.Pattern amountPattern =
+            java.util.regex.Pattern.compile(
+                    "(?:₹|Rs\\.?\\s*)([\\d,]+(?:\\.\\d{1,2})?)",
+                    java.util.regex.Pattern.CASE_INSENSITIVE
+            );
+
+    int i = 0;
+
+    while (i < lines.length) {
+
+        String line = lines[i].trim();
+
+        if (!datePattern.matcher(line).matches()) {
+            i++;
+            continue;
+        }
+
+        try {
+
+            LocalDate date = parseStatementDate(line);
+
+            StringBuilder block = new StringBuilder();
+
+            i++;
+
+            while (i < lines.length &&
+                    !datePattern.matcher(lines[i].trim()).matches()) {
+
+                block.append(lines[i]).append("\n");
+                i++;
+            }
+
+            String transaction = block.toString();
+
+            String lower = transaction.toLowerCase(Locale.ROOT);
+
+            String type;
+            String description;
+
+            if (lower.contains("received from")) {
+
+                type = "income";
+
+                int start = lower.indexOf("received from");
+
+                description = transaction.substring(start)
+                        .split("\\R")[0].trim();
+
+            } else if (lower.contains("paid to")) {
+
+                type = "expense";
+
+                int start = lower.indexOf("paid to");
+
+                description = transaction.substring(start)
+                        .split("\\R")[0].trim();
+
+            } else {
+                ignored++;
+                continue;
+            }
+
+            java.util.regex.Matcher amountMatcher =
+                    amountPattern.matcher(transaction);
+
+            double amount = 0;
+
+            while (amountMatcher.find()) {
+                amount = parseAmount(amountMatcher.group(1));
+            }
+
+            if (amount <= 0) {
+    ignored++;
+    continue;
+}
+
+final double transactionAmount = amount;
+
+String category = categorizeUpi(description, type);
+
+            boolean duplicate = existing.stream().anyMatch(t ->
+                    t.date().equals(date)
+                    && t.type().equals(type)
+                    && t.mode().equalsIgnoreCase("UPI")
+                    &&Math.abs(t.amount() - transactionAmount) < 0.001
+                    && t.note().equalsIgnoreCase(description)
+            );
+
+            if (duplicate) {
+                duplicates++;
+                continue;
+            }
+
+            Txn newTxn = new Txn(
+                    0,
+                    date,
+                    type,
+                    category,
+                    "UPI",
+                    transactionAmount,
+                    description
+            );
+
+            repo.addTxn(newTxn);
+            existing.add(newTxn);
+
+            imported++;
+
+        } catch (Exception e) {
+            ignored++;
+        }
+    }
+
+    return "Imported " + imported
+            + " Google Pay transactions. Skipped "
+            + duplicates + " possible duplicates. Ignored "
+            + ignored + " entries.";
+}
     static void handle(HttpExchange ex) throws IOException {
         String path = ex.getRequestURI().getPath();
         try {
             Map<String, String> q = parseForm(ex.getRequestURI().getRawQuery());
             if (ex.getRequestMethod().equals("POST")) {
-                Map<String, String> f = parseForm(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+    if (path.equals("/transactions/import")) {
+        handleCsvImport(ex);
+        return;
+    }
+
+    Map<String, String> f = parseForm(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
                 String home = path.startsWith("/budget") ? "/budget" : path.startsWith("/goals") ? "/goals" : "/transactions";
                 try {
                     redirect(ex, doPost(path, f));
@@ -621,7 +1238,15 @@ public class SmartSpend {
         b.append("<div class='card'><h2>Add transaction</h2>")
                 .append(txnForm("/transactions/add", null, "Add"))
                 .append("</div>");
-
+        b.append("<div class='card'>")
+         .append("<h2>Import UPI Transactions</h2>")
+         .append("<p class='muted'>Upload your bank or UPI statement in CSV or PDF format.</p>")
+         .append("<form method='post' action='/transactions/import' enctype='multipart/form-data'>")
+         .append("<label>Select bank statement (CSV or PDF)</label>")
+         .append("<input type='file' name='file' accept='.csv,.pdf,text/csv,application/pdf' required>")
+         .append("<button type='submit'>Import Transactions</button>")
+         .append("</form>")
+         .append("</div>");
         b.append("<div class='card'><h2>Transaction history</h2>")
                 .append("<form method='get' action='/transactions' class='filters'>")
                 .append("<label>Month<input type='month' name='month' value='").append(mo == null ? "" : mo.toString()).append("'></label>")
