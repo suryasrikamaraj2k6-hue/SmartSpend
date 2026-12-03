@@ -16,6 +16,6 @@ COPY --from=deps /deps /app/lib
 
 RUN javac --add-modules jdk.httpserver -cp "/app/lib/*" SmartSpend.java
 
-EXPOSE 8080
+EXPOSE 10000
 
 CMD ["sh", "-c", "java --add-modules jdk.httpserver -cp '/app:/app/lib/*' SmartSpend"]

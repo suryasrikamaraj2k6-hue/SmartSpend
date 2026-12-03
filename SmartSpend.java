@@ -21,9 +21,6 @@
  * Optional MySQL storage (JDBC):  see the README section at the bottom of this file.
  */
 
-import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpServer;
-
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
@@ -50,6 +47,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
 
 public class SmartSpend {
 
@@ -464,7 +464,7 @@ public class SmartSpend {
         }
         if (demo && repo.transactions().isEmpty()) seedDemoData();
 
-        HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+        HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
         server.createContext("/", SmartSpend::handle);
         server.start();
         System.out.println("SmartSpend is running.  Open  http://localhost:" + port);
