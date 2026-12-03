@@ -1028,13 +1028,26 @@ public class SmartSpend {
         return m;
     }
 
-    static void send(HttpExchange ex, int code, String html) throws IOException {
-        byte[] data = html.getBytes(StandardCharsets.UTF_8);
-        ex.getResponseHeaders().set("Content-Type", "text/html; charset=utf-8");
-        ex.sendResponseHeaders(code, data.length);
-        ex.getResponseBody().write(data);
+   static void send(HttpExchange ex, int code, String html) throws IOException {
+    byte[] data = html.getBytes(StandardCharsets.UTF_8);
+
+    ex.getResponseHeaders().set(
+        "Content-Type", "text/html; charset=utf-8"
+    );
+
+    if ("HEAD".equalsIgnoreCase(ex.getRequestMethod())) {
+        ex.getResponseHeaders().set(
+            "Content-Length", String.valueOf(data.length)
+        );
+        ex.sendResponseHeaders(code, -1);
         ex.close();
+        return;
     }
+
+    ex.sendResponseHeaders(code, data.length);
+    ex.getResponseBody().write(data);
+    ex.close();
+}
 
     static void redirect(HttpExchange ex, String to) throws IOException {
         ex.getResponseHeaders().set("Location", to);
